@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.ubi
+*.zip
+*.sha256
+/backups/
+/runtime/
