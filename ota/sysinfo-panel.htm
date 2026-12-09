@@ -1,0 +1,128 @@
+<%
+local http = require "luci.http"
+local dispatcher = require "luci.dispatcher"
+local fs = require "nixio.fs"
+local util = require "luci.util"
+local output
+local candidate
+local operation
+if http.getenv("REQUEST_METHOD") == "POST" then
+    local origin = http.getenv("HTTP_ORIGIN")
+    local host = http.getenv("HTTP_HOST")
+    if host and (origin == "http://" .. host or origin == "https://" .. host) then
+        operation = http.formvalue("ota_action")
+    else
+        output = "请求来源不一致。请从当前路由器后台重新打开这页。"
+    end
+end
+if operation == "check" then
+    local proc = io.popen("/usr/sbin/cr8818-ota check 2>/dev/null", "r")
+    local result = proc and proc:read("*l") or ""
+    if proc then proc:close() end
+    candidate = result:match("^available (%d+)$")
+    if candidate then
+        output = "适配包已就绪，可以安装。"
+    elseif result == "adaptation_pending" then
+        output = "这个官方版本的 CR8818 适配包尚未发布。"
+    elseif result == "channel_unavailable" then
+        output = "暂时无法读取 CR8818 适配包信息。"
+    elseif result ~= "" then
+        output = "适配包校验未通过。"
+    end
+elseif operation == "install" then
+    local rev = http.formvalue("ota_revision")
+    if type(rev) == "string" and #rev <= 9 and rev:match("^[1-9]%d*$") then
+        os.execute("/usr/sbin/cr8818-ota install " .. rev .. " </dev/null >/dev/null 2>&1 &")
+        output = "已提交安装请求。请保持供电，安装成功后会重启。"
+    end
+end
+local official = fs.readfile("/var/run/cr8818-ota/official", 80) or ""
+local official_version = official:match("^official_available (%d+%.%d+%.%d+)%s*$")
+local official_text = "点击检查更新，查询小米 AX3000 V2 官方版本。"
+if official_version then
+    official_text = "小米官方已推送 " .. official_version .. "。"
+elseif official:match("^official_current%s*$") then
+    official_text = "小米官方当前没有更新。"
+elseif official:match("^official_unavailable%s*$") then
+    official_text = "暂时无法查询小米官方更新。"
+end
+local state = fs.readfile("/var/run/cr8818-ota/status", 80)
+local statuses = {
+    checking = "正在核对版本",
+    downloading = "正在下载",
+    writing = "正在写入空闲系统槽",
+    verifying = "正在回读校验",
+    rebooting = "正在重启",
+    failed = "升级失败，请查看串口或本机日志"
+}
+local status_text = state and statuses[state:match("^([a-z]+)%s*$")]
+local route = dispatcher.build_url("web", (tonumber(netmod) == 1 or tonumber(netmod) == 2) and "apsetting" or "setting", "upgrade")
+%>
+<div class="mod-upgrade">
+    <div class="hd"><h3>系统升级</h3></div>
+    <div class="bd">
+        <p>当前版本 · AX3000 V2 <%=util.pcdata(XQSysUtil.getDisplayRomVersion() or "")%></p>
+        <div id="cr8818-update-result" aria-live="polite">
+            <p><%=util.pcdata(official_text)%></p>
+            <% if output then %><p><%=util.pcdata(output)%></p><% end %>
+            <% if status_text then %><p><%=util.pcdata(status_text)%></p><% end %>
+        </div>
+        <form id="cr8818-update-check" action="<%=util.pcdata(route)%>" method="post">
+            <input type="hidden" name="ota_action" value="check">
+            <button type="submit" class="btn btn-dft btn-l"><span>检查更新</span></button>
+        </form>
+        <p id="cr8818-update-feedback" role="status" hidden></p>
+        <div id="cr8818-update-install">
+            <% if candidate then %>
+            <form action="<%=util.pcdata(route)%>" method="post" onsubmit="return confirm('安装更新会短暂中断网络，确认继续？')">
+                <input type="hidden" name="ota_action" value="install">
+                <input type="hidden" name="ota_revision" value="<%=candidate%>">
+                <button type="submit" class="btn btn-primary btn-l"><span>安装更新</span></button>
+            </form>
+            <% end %>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    var form = document.getElementById("cr8818-update-check");
+    var button = form.querySelector("button");
+    var result = document.getElementById("cr8818-update-result");
+    var feedback = document.getElementById("cr8818-update-feedback");
+    var install = document.getElementById("cr8818-update-install");
+
+    form.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        if (button.disabled) return;
+
+        button.disabled = true;
+        feedback.hidden = false;
+        feedback.textContent = "正在检查小米官方更新…";
+
+        try {
+            var response = await fetch(form.action, {
+                method: "POST",
+                credentials: "same-origin",
+                body: new URLSearchParams(new FormData(form))
+            });
+            if (!response.ok) throw new Error("Update request failed");
+
+            var page = new DOMParser().parseFromString(await response.text(), "text/html");
+            var updatedResult = page.getElementById(result.id);
+            var updatedInstall = page.getElementById(install.id);
+            if (!updatedResult || !updatedInstall) throw new Error("Update result missing");
+
+            result.replaceWith(updatedResult);
+            result = updatedResult;
+            install.replaceWith(updatedInstall);
+            install = updatedInstall;
+            feedback.hidden = true;
+        } catch (error) {
+            feedback.textContent = "检查失败，请确认登录状态后重试。";
+        } finally {
+            button.disabled = false;
+        }
+    });
+}());
+</script>

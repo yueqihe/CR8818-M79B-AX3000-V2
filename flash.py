@@ -16,18 +16,23 @@ from serial.tools import list_ports
 
 ROOT = Path(__file__).resolve().parent
 VERSION = "1.0.37"
-IMAGE = "RA80V2-1.0.37-CR8818-b23-factory-ssid.ubi"
+PACKAGE_BUILD = f"{VERSION} OTA"
+IMAGE = "RA80V2-1.0.37-CR8818-project-OTA.ubi"
 IMAGE_PEBS = 194
 ERASEBLOCK = 131072
-IMAGE_SHA = "6bdbb5a575fae714eb3bb0bde94536ad7b4369a075c65394f98c488de1ff52bd"
-IMAGE_MD5 = "fbab27d302a5cfe54d7a278c830758d1"
+IMAGE_SHA = "01ee0d5a3ce76f52d7a501e0e17dbe36052761563da5a5c4ef21bba97dd4284d"
+IMAGE_MD5 = "a0b2820c1b0c8c2060fa7faecf8471a0"
+IMAGE_VOLUMES = ("afa2f37965ccb0bda334b195628235a1", "85c5aa8bd1a3a552f80736b9b9de6a92")
 BDF_MD5 = "dc2642d0bd3873269f72b073523c4e9c"
 VOLUMES = {
     "1.0.34": {
         ("667c3ed7cd808e31f6e4bc97fd104e81", "c4c9e64b8227643cd1ad5cdf72c9e537"),
         ("667c3ed7cd808e31f6e4bc97fd104e81", "e33c5dcaee28c7e8132c14972ab54389"),
     },
-    VERSION: {("afa2f37965ccb0bda334b195628235a1", "8fa3ccd7d967b3af5df44520abfd74fa")},
+    VERSION: {
+        ("afa2f37965ccb0bda334b195628235a1", "8fa3ccd7d967b3af5df44520abfd74fa"),
+        IMAGE_VOLUMES,
+    },
 }
 SLOTS = ("rootfs", "rootfs_1")
 SLOT_BYTES = 30 * 1024 * 1024
@@ -96,9 +101,11 @@ def probe(port):
     files = ("/dev/ubi0_0", "/dev/ubi0_1", "/lib/firmware/IPQ5018/bdwlan.b23")
     response = command(port, "md5sum " + " ".join(files), 45)
     hashes = dict((path, digest) for digest, path in re.findall(r"(?m)^([0-9a-f]{32})\s+(\S+)$", response))
-    require(tuple(hashes.get(path) for path in files[:2]) in VOLUMES[version]
+    volume_hashes = tuple(hashes.get(path) for path in files[:2])
+    require(volume_hashes in VOLUMES[version]
             and hashes.get(files[2]) == BDF_MD5, "V2 固件或无线文件校验不符")
-    return slot, lan, fields["ART"], version
+    installed_build = PACKAGE_BUILD if volume_hashes == IMAGE_VOLUMES else version
+    return slot, lan, fields["ART"], installed_build
 
 
 def computer_address(router):
@@ -255,8 +262,11 @@ def boot_and_verify(port, state, target, out):
     end = time.monotonic() + 145
     while time.monotonic() < end:
         try:
+            # Early boot output can leave an incomplete command on the serial console.
+            port.write(b"\x03\r")
+            time.sleep(0.4)
             next_state = probe(port)
-            require(next_state[0] == target and next_state[2:] == (art, VERSION), "新槽启动身份或 ART 校验不符")
+            require(next_state[0] == target and next_state[2:] == (art, PACKAGE_BUILD), "新槽启动身份或 ART 校验不符")
             lan = next_state[1]
             ready = command(port, (
                 f"curl -fsS --max-time 4 http://{lan}/cgi-bin/luci/api/xqsystem/init_info "
@@ -276,7 +286,7 @@ def install(port, state, selection, work, image, host):
         target = flash_inactive(port, state, work, image, host)
         return boot_and_verify(port, state, target, work / f"boot-slot{target}.log")
 
-    if state[0] == 0 or state[3] != VERSION:
+    if state[0] == 0 or state[3] != PACKAGE_BUILD:
         original_lan = state[1]
         target = flash_inactive(port, state, work, image, host)
         state = boot_and_verify(port, state, target, work / f"boot-slot{target}.log")
@@ -286,7 +296,7 @@ def install(port, state, selection, work, image, host):
         target = flash_inactive(port, state, work, image, host)
         state = boot_and_verify(port, state, target, work / "boot-primary.log")
 
-    require(state[0] == 0 and state[3] == VERSION, "主槽新版未启动，保留备用槽内容")
+    require(state[0] == 0 and state[3] == PACKAGE_BUILD, "主槽新版未启动，保留备用槽内容")
     check_inactive(port, 0)
     require(command(port, "nvram get flag_last_success").splitlines()[-1] == "0", "上次成功启动的标记未指向主槽")
     command(port, "mtd erase rootfs_1 && sync", 120)
@@ -320,9 +330,9 @@ def run_install(selection):
             target = check_inactive(port, active)
             print(f"只读检查通过。可写入的非活动槽为 {target}，未写入闪存。")
             return
-        require(selection != "1" or system != VERSION,
+        require(selection != "1" or system != PACKAGE_BUILD,
                 "当前已运行本包版本。无需重刷，已有旧槽会保留。")
-        if selection == "2" and system == VERSION and active == 0 and standby_is_blank(port):
+        if selection == "2" and system == PACKAGE_BUILD and active == 0 and standby_is_blank(port):
             print("已从主槽运行本包版本，备用槽为空。")
             return
         if system == "stock":
@@ -338,7 +348,7 @@ def run_install(selection):
 
 def main():
     while True:
-        print(f"\nCR8818 M79 B / AX3000 V2 {VERSION} Windows TTL 刷机")
+        print(f"\nCR8818 M79 B / AX3000 V2 {PACKAGE_BUILD} Windows TTL 刷机")
         print("仅一台 CR8818 M79 B 实机验证，其他 8808 B 板待测。")
         print("1. 安装到空闲槽，保留旧系统")
         print("2. 覆盖旧系统，只保留新版主槽")

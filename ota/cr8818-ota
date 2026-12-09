@@ -1,0 +1,151 @@
+#!/bin/sh
+set -eu
+
+repository=https://github.com/yueqihe/CR8818-M79B-AX3000-V2
+channel=https://raw.githubusercontent.com/yueqihe/CR8818-M79B-AX3000-V2/main/ota/channel.json
+revision_file=/usr/share/cr8818-ota/revision
+state_dir=/var/run/cr8818-ota
+
+die() {
+    printf '%s\n' "$1"
+    exit 1
+}
+
+decimal() {
+    case "$1" in
+        ""|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 9 ]
+}
+
+fetch() {
+    curl --fail --silent --show-error --location --max-redirs 4 \
+        --proto '=https' --proto-redir '=https' --connect-timeout 8 \
+        --max-time "$3" --max-filesize "$4" --output "$2" "$1"
+}
+
+refresh_official() {
+    check=$(timeout -t 18 lua /usr/share/cr8818-ota/official-check.lua 2>/dev/null |
+        awk '/^official_(current|unavailable)$/ || /^official_available [0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }')
+    [ -n "$check" ] || check=official_unavailable
+    mkdir -p "$state_dir"
+    cache=$(mktemp "$state_dir/official.XXXXXX")
+    printf '%s\n' "$check" > "$cache"
+    mv -f "$cache" "$state_dir/official"
+    official_version=
+    case "$check" in
+        "official_available "*) official_version=${check#official_available } ;;
+    esac
+}
+
+manifest() {
+    fetch "$channel" "$scratch/channel.json" 14 8192 || die channel_unavailable
+    json() { jsonfilter -i "$scratch/channel.json" -e "@.$1"; }
+    [ "$(json model)" = CR8818 ] || die invalid_model
+    current=$(cat "$revision_file")
+    candidate=$(json revision)
+    decimal "$current" && decimal "$candidate" || die invalid_revision
+    [ "$candidate" -gt "$current" ] || die adaptation_pending
+    [ "$(json upstream_version)" = "$official_version" ] || die adaptation_pending
+
+    size=$(json size)
+    sha=$(json sha256)
+    decimal "$size" || die invalid_size
+    [ "$size" -ge 1048576 ] && [ "$size" -le 28311552 ] &&
+        [ "$((size % 131072))" -eq 0 ] || die invalid_size
+    case "$sha" in
+        ""|*[!0-9a-f]*) die invalid_hash ;;
+    esac
+    [ "${#sha}" -eq 64 ] || die invalid_hash
+}
+
+check_device() {
+    [ "$(bdata get model)" = CR8818 ] || die invalid_model
+    grep -q 'cnss2.bdf_integrated=0x23 ' /proc/cmdline || die invalid_model
+    grep -qx 'mtd18: 01e00000 00020000 "rootfs"' /proc/mtd &&
+        grep -qx 'mtd19: 01e00000 00020000 "rootfs_1"' /proc/mtd || die invalid_layout
+
+    case "$(cat /sys/class/ubi/ubi0/mtd_num)" in
+        18) active=0; target=1; mtd=19; part=rootfs_1 ;;
+        19) active=1; target=0; mtd=18; part=rootfs ;;
+        *) die invalid_slot ;;
+    esac
+    case "$active" in
+        0) grep -q 'ubi.mtd=rootfs ' /proc/cmdline ;;
+        1) grep -q 'ubi.mtd=rootfs_1 ' /proc/cmdline ;;
+    esac || die invalid_slot
+    [ "$(nvram get flag_boot_rootfs)" = "$active" ] &&
+        [ "$(nvram get flag_last_success)" = "$active" ] &&
+        [ "$(nvram get flag_boot_success)" = 1 ] &&
+        [ "$(cat "/sys/class/mtd/mtd$mtd/bad_blocks")" = 0 ] || die slot_not_ready
+    for instance in /sys/class/ubi/ubi[0-9]/mtd_num; do
+        [ "$(cat "$instance")" != "$mtd" ] || die slot_in_use
+    done
+}
+
+status() {
+    printf '%s\n' "$1" > "$state_dir/status.new"
+    mv -f "$state_dir/status.new" "$state_dir/status"
+}
+
+[ "$(id -u)" -eq 0 ] || die root_required
+umask 077
+scratch=$(mktemp -d /tmp/cr8818-ota.XXXXXX)
+trap 'rm -rf "$scratch"' EXIT
+case "${1-}" in
+    official)
+        refresh_official
+        ;;
+    check)
+        refresh_official
+        [ -n "$official_version" ] || exit 0
+        manifest
+        printf 'available %s\n' "$candidate"
+        ;;
+    install)
+        decimal "${2-}" || die invalid_revision
+        mkdir -p "$state_dir"
+        exec 9>"$state_dir/lock"
+        flock -n 9 || die busy
+        status checking
+        trap 'if [ "$?" -ne 0 ]; then status failed; fi; rm -rf "$scratch"' EXIT
+
+        refresh_official
+        [ -n "$official_version" ] || die official_update_unavailable
+        manifest
+        [ "$candidate" -gt "$current" ] && [ "$candidate" = "$2" ] || die release_changed
+        check_device
+        previous_active=$active
+        available=$(df -k /tmp | awk 'END {print $4}')
+        [ "$available" -ge "$((size / 1024 + 4096))" ] || die no_space
+
+        status downloading
+        url="$repository/releases/download/ota-$candidate/firmware.ubi"
+        fetch "$url" "$scratch/firmware.ubi" 240 "$size" || die download_failed
+        [ "$(wc -c < "$scratch/firmware.ubi")" -eq "$size" ] || die bad_size
+        digest=$(openssl dgst -sha256 -r "$scratch/firmware.ubi" | awk '{print $1}')
+        [ "$digest" = "$sha" ] || die bad_hash
+        [ "$(head -c 4 "$scratch/firmware.ubi")" = "UBI#" ] || die invalid_image
+
+        check_device
+        [ "$active" = "$previous_active" ] || die active_slot_changed
+        status writing
+        mtd -q -e "$part" write "$scratch/firmware.ubi" "$part" || die flash_failed
+        sync
+        status verifying
+        digest=$(dd if="/dev/mtd${mtd}ro" bs=131072 count="$((size / 131072))" 2>/dev/null |
+            openssl dgst -sha256 -r | awk '{print $1}')
+        [ "$digest" = "$sha" ] || die readback_failed
+
+        nvram set flag_ota_reboot=0
+        nvram set flag_try_sys1_failed=0
+        nvram set flag_try_sys2_failed=0
+        nvram set "flag_boot_rootfs=$target"
+        nvram set "flag_last_success=$target"
+        nvram commit
+        sync
+        status rebooting
+        reboot || die reboot_failed
+        ;;
+    *) die invalid_action ;;
+esac
